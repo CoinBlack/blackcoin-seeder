@@ -10,6 +10,20 @@
 
 using namespace std;
 
+static uint256 GetCheckpointPrevHash(const bool testnet = fTestNet) {
+  // Mainnet: block 6,131,999; Testnet: block 3,055,999
+  return uint256(string(testnet
+      ? "8b88fa1214e8e88e72a783cf7004376c765873938b0bf53038eebf67914c17c7"
+      : "aece437b3d0c821c9337b25787eec880c3f61edc7b65520953fee764987daead"));
+}
+
+static uint256 GetCheckpointHash(const bool testnet = fTestNet) {
+  // Protocol V3.2 checkpoints: mainnet 6,132,000; testnet 3,056,000
+  return uint256(string(testnet
+      ? "20e22e38f1b1190d0b638b14349b12fb0ce7d7cb4f0b9c88ab4799247a124d2d"
+      : "ee039f515464a3bc12fc539a2591a72dbb48807656fdb4a53a86526bcb3cff70"));
+}
+
 class CNode {
   SOCKET sock;
   CDataStream vSend;
@@ -23,6 +37,8 @@ class CNode {
   int ban;
   int64 doneAfter;
   CAddress you;
+  bool fSentGetHeaders;
+  bool fCheckpointVerified;
 
   int GetTimeout() {
       if (you.IsTor())
@@ -80,7 +96,7 @@ class CNode {
     CAddress me(CService("0.0.0.0"));
     BeginMessage("version");
     int nBestHeight = GetRequireHeight();
-    string ver = "/blackcoin-seeder:28.4.0/";
+    string ver = "/blackcoin-seeder:28.4.2/";
     uint8_t fRelayTxs = 0;
     vSend << PROTOCOL_VERSION << nLocalServices << nTime << you << me << nLocalNonce << ver << nBestHeight << fRelayTxs;
     EndMessage();
@@ -88,13 +104,29 @@ class CNode {
  
   void GotVersion() {
     // printf("\n%s: version %i\n", ToString(you).c_str(), nVersion);
-    if (vAddr) {
-      BeginMessage("getaddr");
-      EndMessage();
-      doneAfter = time(NULL) + GetTimeout();
-    } else {
-      doneAfter = time(NULL) + 1;
+    if (GetRequireHeight() < GetCheckpointHeight()) {
+      // Custom lower -x height override; skip hardcoded V3.2 checkpoint check.
+      fCheckpointVerified = true;
+      if (vAddr) {
+        BeginMessage("getaddr");
+        EndMessage();
+        doneAfter = time(NULL) + GetTimeout();
+      } else {
+        doneAfter = time(NULL) + 1;
+      }
+      return;
     }
+    if (nStartingHeight < GetCheckpointHeight()) {
+      // Peer is still syncing below the V3.2 checkpoint; reject without banning.
+      doneAfter = 1;
+      return;
+    }
+    BeginMessage("getheaders");
+    vector<uint256> vHave(1, GetCheckpointPrevHash());
+    vSend << PROTOCOL_VERSION << vHave << GetCheckpointHash();
+    EndMessage();
+    fSentGetHeaders = true;
+    doneAfter = time(NULL) + GetTimeout();
   }
 
   bool ProcessMessage(string strCommand, CDataStream& vRecv) {
@@ -128,10 +160,34 @@ class CNode {
     if (strCommand == "verack") {
       this->vRecv.SetVersion(min(nVersion, PROTOCOL_VERSION));
       GotVersion();
-      return false;
+      return (doneAfter == 1);
+    }
+
+    if (strCommand == "headers" && fSentGetHeaders && !fCheckpointVerified) {
+      uint64 nCount = ReadCompactSize(vRecv);
+      if (nCount >= 1 && vRecv.size() >= 80) {
+        uint256 hash = Hash(vRecv.begin(), vRecv.begin() + 80);
+        if (hash == GetCheckpointHash()) {
+          fCheckpointVerified = true;
+          if (vAddr) {
+            BeginMessage("getaddr");
+            EndMessage();
+            doneAfter = time(NULL) + GetTimeout();
+            return false;
+          }
+          doneAfter = 1;
+          return true;
+        }
+        // Peer returned a different chain's header for the V3.2 checkpoint locator.
+        ban = 86400;
+        return true;
+      }
+      // Empty or truncated headers (e.g. peer in IBD / low chainwork); reject without banning.
+      doneAfter = 1;
+      return true;
     }
     
-    if (strCommand == "addr" && vAddr) {
+    if (strCommand == "addr" && vAddr && fCheckpointVerified) {
       vector<CAddress> vAddrNew;
       vRecv >> vAddrNew;
       // printf("%s: got %i addresses\n", ToString(you).c_str(), (int)vAddrNew.size());
@@ -203,7 +259,10 @@ class CNode {
   }
   
 public:
-  CNode(const CService& ip, vector<CAddress>* vAddrIn) : you(ip), nHeaderStart(-1), nMessageStart(-1), vAddr(vAddrIn), ban(0), doneAfter(0), nVersion(0) {
+  CNode(const CService& ip, vector<CAddress>* vAddrIn)
+      : you(ip), nHeaderStart(-1), nMessageStart(-1), vAddr(vAddrIn),
+        ban(0), doneAfter(0), nVersion(0), nStartingHeight(0),
+        fSentGetHeaders(false), fCheckpointVerified(false) {
     vSend.SetType(SER_NETWORK);
     vSend.SetVersion(0);
     vRecv.SetType(SER_NETWORK);
@@ -259,7 +318,7 @@ public:
     if (sock == INVALID_SOCKET) res = false;
     close(sock);
     sock = INVALID_SOCKET;
-    return (ban == 0) && res;
+    return (ban == 0) && res && fCheckpointVerified;
   }
   
   int GetBan() {

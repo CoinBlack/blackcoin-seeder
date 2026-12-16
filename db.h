@@ -15,9 +15,14 @@
 #define REQUIRE_VERSION 70016
 
 extern int nMinimumHeight;
+static inline int GetCheckpointHeight(const bool testnet = fTestNet)
+{
+    return testnet ? 3056000 : 6132000;
+}
+
 static inline int GetRequireHeight(const bool testnet = fTestNet)
 {
-    return nMinimumHeight ? nMinimumHeight : (testnet ? 2883800 : 5969200);
+    return nMinimumHeight ? nMinimumHeight : GetCheckpointHeight(testnet);
 }
 
 std::string static inline ToString(const CService &ip) {
